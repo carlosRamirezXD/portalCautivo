@@ -1,0 +1,587 @@
+#!/bin/bash
+
+################################################################################
+# Script: Portal Cautivo Completo - Instalación y Configuración
+# Propósito: Instalar dependencias y configurar portal cautivo funcional
+# SO Objetivo: Kali Linux
+################################################################################
+
+# Colores
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# Configuración del Portal
+SSID="Carlos_Ram"
+PASSPHRASE="12345678"
+GATEWAY_IP="192.168.10.1"
+DHCP_RANGE="192.168.10.10,192.168.10.250,12h"
+INTERFACE_WIFI="wlan0"
+INTERFACE_INET=""
+
+################################################################################
+# Helpers
+################################################################################
+log() { echo -e "${GREEN}[*]${NC} $1"; }
+error() { echo -e "${RED}[!]${NC} $1"; }
+warn() { echo -e "${YELLOW}[!]${NC} $1"; }
+info() { echo -e "${CYAN}[i]${NC} $1"; }
+
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        error "Este script requiere permisos de root."
+        exit 1
+    fi
+}
+
+################################################################################
+# FASE 1: LIMPIEZA COMPLETA
+################################################################################
+cleanup_system() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 1: LIMPIEZA COMPLETA DEL SISTEMA${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    log "Deteniendo todos los servicios relacionados..."
+    systemctl stop hostapd 2>/dev/null
+    systemctl stop dnsmasq 2>/dev/null
+    systemctl stop nodogsplash 2>/dev/null
+    systemctl disable hostapd 2>/dev/null
+    systemctl disable dnsmasq 2>/dev/null
+    systemctl disable nodogsplash 2>/dev/null
+    
+    killall -9 hostapd 2>/dev/null
+    killall -9 dnsmasq 2>/dev/null
+    killall -9 nodogsplash 2>/dev/null
+    
+    log "Reseteando iptables..."
+    iptables -F
+    iptables -X
+    iptables -t nat -F
+    iptables -t nat -X
+    iptables -t mangle -F
+    iptables -t mangle -X
+    iptables -P INPUT ACCEPT
+    iptables -P FORWARD ACCEPT
+    iptables -P OUTPUT ACCEPT
+    
+    log "Eliminando paquetes anteriores..."
+    apt-get remove --purge -y hostapd dnsmasq dnsmasq-base 2>/dev/null
+    apt-get autoremove -y 2>/dev/null
+    
+    log "Eliminando NoDogSplash compilado..."
+    rm -f /usr/bin/nodogsplash 2>/dev/null
+    rm -f /usr/local/bin/nodogsplash 2>/dev/null
+    rm -rf /etc/nodogsplash 2>/dev/null
+    rm -rf /usr/lib/nodogsplash 2>/dev/null
+    rm -rf /var/lib/nodogsplash 2>/dev/null
+    
+    log "Limpiando configuraciones antiguas..."
+    rm -f /etc/hostapd/hostapd.conf 2>/dev/null
+    rm -f /etc/dnsmasq.conf 2>/dev/null
+    rm -f /etc/default/hostapd 2>/dev/null
+    rm -rf /tmp/nodogsplash 2>/dev/null
+    
+    log "✅ Limpieza completa finalizada.\n"
+}
+
+################################################################################
+# FASE 2: ACTUALIZACIÓN E INSTALACIÓN DE DEPENDENCIAS
+################################################################################
+install_dependencies() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 2: INSTALACIÓN DE DEPENDENCIAS${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    log "Actualizando lista de paquetes..."
+    apt-get update
+    
+    log "Instalando dependencias y herramientas..."
+    apt-get install -y \
+        build-essential \
+        git \
+        libmicrohttpd-dev \
+        iptables \
+        iproute2 \
+        rfkill \
+        net-tools \
+        wireless-tools \
+        iw \
+        hostapd \
+        dnsmasq
+    
+    if [ $? -ne 0 ]; then
+        error "Error al instalar dependencias."
+        exit 1
+    fi
+    
+    log "✅ Dependencias instaladas correctamente.\n"
+}
+
+################################################################################
+# FASE 3: COMPILACIÓN E INSTALACIÓN DE NODOGSPLASH
+################################################################################
+install_nodogsplash() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 3: COMPILACIÓN DE NODOGSPLASH${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    NODOGSPLASH_DIR="/tmp/nodogsplash"
+    
+    log "Clonando repositorio de NoDogSplash..."
+    cd /tmp
+    rm -rf "$NODOGSPLASH_DIR" 2>/dev/null
+    
+    git clone https://github.com/nodogsplash/nodogsplash.git
+    
+    if [ ! -d "$NODOGSPLASH_DIR" ]; then
+        error "Error al clonar el repositorio de NoDogSplash."
+        exit 1
+    fi
+    
+    cd "$NODOGSPLASH_DIR"
+    
+    log "Compilando NoDogSplash..."
+    make
+    
+    if [ $? -ne 0 ]; then
+        error "Error durante la compilación de NoDogSplash."
+        exit 1
+    fi
+    
+    log "Instalando NoDogSplash..."
+    make install
+    
+    
+    log "✅ NoDogSplash instalado correctamente.\n"
+}
+
+################################################################################
+# FASE 4: PREPARACIÓN DEL SISTEMA
+################################################################################
+prepare_system() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 4: PREPARACIÓN DEL SISTEMA${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    log "Detectando interfaz de internet..."
+    INTERFACE_INET=$(ip route | grep default | awk '{print $5}' | head -n 1)
+    if [[ -z "$INTERFACE_INET" ]]; then
+        warn "No hay conexión a internet detectada. El portal funcionará en modo local."
+    else
+        info "Internet detectado en: $INTERFACE_INET"
+    fi
+
+    log "Deteniendo servicios conflictivos..."
+    systemctl stop systemd-resolved 2>/dev/null
+    systemctl disable systemd-resolved 2>/dev/null
+    
+    log "Gestionando NetworkManager..."
+    if command -v nmcli &>/dev/null; then
+        log "Desactivando WiFi en NetworkManager..."
+        nmcli radio wifi off 2>/dev/null
+        sleep 1
+        
+        log "Desbloqueando hardware WiFi..."
+        rfkill unblock wifi
+        rfkill unblock all
+        sleep 2
+    else
+        rfkill unblock wifi
+        rfkill unblock all
+    fi
+
+    log "Configurando interfaz $INTERFACE_WIFI..."
+    ip link set "$INTERFACE_WIFI" down
+    ip addr flush dev "$INTERFACE_WIFI"
+    ip addr add "$GATEWAY_IP/24" dev "$INTERFACE_WIFI"
+    ip link set "$INTERFACE_WIFI" up
+    
+    log "✅ Sistema preparado.\n"
+}
+
+################################################################################
+# FASE 5: CONFIGURACIÓN DE HOSTAPD
+################################################################################
+setup_hostapd() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 5: CONFIGURACIÓN DE HOSTAPD${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    log "Creando directorio de configuración..."
+    mkdir -p /etc/hostapd
+    
+    log "Generando /etc/hostapd/hostapd.conf..."
+    cat > /etc/hostapd/hostapd.conf <<EOF
+interface=$INTERFACE_WIFI
+driver=nl80211
+ssid=$SSID
+hw_mode=g
+channel=6
+macaddr_acl=0
+auth_algs=1
+ignore_broadcast_ssid=0
+wmm_enabled=0
+
+# WPA2
+wpa=2
+wpa_passphrase=$PASSPHRASE
+wpa_key_mgmt=WPA-PSK
+wpa_pairwise=TKIP
+rsn_pairwise=CCMP
+EOF
+    
+    log "✅ Hostapd configurado.\n"
+}
+
+################################################################################
+# FASE 6: CONFIGURACIÓN DE DNSMASQ
+################################################################################
+setup_dnsmasq() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 6: CONFIGURACIÓN DE DNSMASQ${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    log "Generando /etc/dnsmasq.conf..."
+    cat > /etc/dnsmasq.conf <<EOF
+interface=$INTERFACE_WIFI
+bind-interfaces
+server=8.8.8.8
+server=1.1.1.1
+domain-needed
+bogus-priv
+dhcp-range=$DHCP_RANGE
+address=/#/$GATEWAY_IP
+log-queries
+log-dhcp
+EOF
+    
+    log "✅ Dnsmasq configurado.\n"
+}
+
+################################################################################
+# FASE 7: CONFIGURACIÓN DE FIREWALL
+################################################################################
+setup_firewall() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 7: CONFIGURACIÓN DE FIREWALL${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    log "Habilitando IP forwarding..."
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+
+    log "Configurando reglas de iptables..."
+    iptables -F
+    iptables -t nat -F
+
+    if [[ -n "$INTERFACE_INET" ]]; then
+        log "Configurando NAT para internet..."
+        iptables -t nat -A POSTROUTING -o "$INTERFACE_INET" -j MASQUERADE
+    fi
+
+    log "Permitiendo tráfico DHCP y DNS..."
+    iptables -A INPUT -i "$INTERFACE_WIFI" -p udp --dport 67:68 --sport 67:68 -j ACCEPT
+    iptables -A INPUT -i "$INTERFACE_WIFI" -j ACCEPT
+    iptables -A FORWARD -i "$INTERFACE_WIFI" -j ACCEPT
+    
+    log "✅ Firewall configurado.\n"
+}
+
+################################################################################
+# FASE 8: CONFIGURACIÓN DE NODOGSPLASH
+################################################################################
+setup_nodogsplash() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 8: CONFIGURACIÓN DE NODOGSPLASH${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    log "Generando /etc/nodogsplash/nodogsplash.conf..."
+    cat > /etc/nodogsplash/nodogsplash.conf <<EOF
+GatewayInterface $INTERFACE_WIFI
+GatewayAddress $GATEWAY_IP
+MaxClients 250
+AuthIdleTimeout 480
+WebRoot /etc/nodogsplash/htdocs
+
+# Reglas pre-autenticación: Solo DNS y DHCP
+FirewallRuleSet preauthenticated-users {
+    FirewallRule allow tcp port 53
+    FirewallRule allow udp port 53
+    FirewallRule allow udp port 67
+    FirewallRule allow udp port 68
+}
+
+# Reglas post-autenticación: Acceso completo
+FirewallRuleSet authenticated-users {
+    FirewallRule allow all
+}
+EOF
+    
+    log "Configurando página de bienvenida profesional..."
+    
+    # Crear directorio si no existe (por seguridad)
+    mkdir -p /etc/nodogsplash/htdocs
+    
+    # Generar splash.html profesional
+    cat > /etc/nodogsplash/htdocs/splash.html << "HTML_EOF"
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>$gatewayname</title>
+    <style>
+        :root {
+            --primary: #4F46E5;
+            --primary-hover: #4338ca;
+            --bg-gradient: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            --card-bg: rgba(255, 255, 255, 0.95);
+            --text-main: #1f2937;
+            --text-sec: #6b7280;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        body {
+            background: var(--bg-gradient);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+
+        .container {
+            background: var(--card-bg);
+            padding: 2.5rem;
+            border-radius: 20px;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2);
+            width: 100%;
+            max-width: 400px;
+            text-align: center;
+            backdrop-filter: blur(10px);
+            animation: fadeIn 0.5s ease-out;
+        }
+
+        .icon {
+            font-size: 3rem;
+            margin-bottom: 1rem;
+            color: var(--primary);
+        }
+
+        h1 {
+            color: var(--text-main);
+            font-size: 1.5rem;
+            font-weight: 700;
+            margin-bottom: 0.5rem;
+        }
+
+        p {
+            color: var(--text-sec);
+            font-size: 0.95rem;
+            line-height: 1.5;
+            margin-bottom: 2rem;
+        }
+
+        .btn {
+            display: block;
+            width: 100%;
+            padding: 14px;
+            background: var(--primary);
+            color: white;
+            border: none;
+            border-radius: 12px;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            text-decoration: none;
+            box-shadow: 0 4px 6px rgba(79, 70, 229, 0.2);
+        }
+
+        .btn:hover {
+            background: var(--primary-hover);
+            transform: translateY(-2px);
+            box-shadow: 0 6px 12px rgba(79, 70, 229, 0.3);
+        }
+
+        .footer {
+            margin-top: 1.5rem;
+            font-size: 0.75rem;
+            color: #9ca3af;
+        }
+
+        @keyframes fadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(20px);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <div class="icon">✨</div>
+        <h1>Bienvenido a $gatewayname</h1>
+        <p>Estás a un paso de conectarte. Por favor, inicia sesión para continuar navegando de forma segura.</p>
+
+        <form method="GET" action="$authaction">
+            <input type="hidden" name="tok" value="$tok">
+            <input type="hidden" name="redir" value="$redir">
+            <button type="submit" class="btn">Conectar a Internet</button>
+        </form>
+
+        <div class="footer">
+            Acceso WiFi Seguro y Rápido
+        </div>
+    </div>
+</body>
+
+</html>
+HTML_EOF
+    
+    log "✅ NoDogSplash configurado y splash.html actualizado.\n"
+}
+
+################################################################################
+# FASE 9: INICIAR SERVICIOS
+################################################################################
+start_services() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   FASE 9: INICIANDO SERVICIOS${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    LOG_OUTPUT="/var/log/portal_hostapd.log"
+    
+    log "Iniciando hostapd..."
+    hostapd -B /etc/hostapd/hostapd.conf > "$LOG_OUTPUT" 2>&1
+    sleep 3
+    
+    if ! pgrep hostapd >/dev/null; then
+        error "Hostapd falló al iniciar. Verifica $LOG_OUTPUT"
+        echo -e "\n${RED}--- ÚLTIMAS LÍNEAS DEL LOG ---${NC}"
+        tail -n 10 "$LOG_OUTPUT"
+        exit 1
+    fi
+    log "✅ Hostapd iniciado correctamente."
+
+    log "Re-aplicando IP al interfaz..."
+    ip addr add "$GATEWAY_IP/24" dev "$INTERFACE_WIFI" 2>/dev/null
+    ip link set "$INTERFACE_WIFI" up
+
+    log "Iniciando dnsmasq..."
+    fuser -k 53/tcp 2>/dev/null
+    fuser -k 53/udp 2>/dev/null
+    dnsmasq -C /etc/dnsmasq.conf
+    sleep 2
+    
+    if ! pgrep dnsmasq >/dev/null; then
+        error "Dnsmasq falló al iniciar."
+        exit 1
+    fi
+    log "✅ Dnsmasq iniciado correctamente."
+
+    log "Iniciando NoDogSplash..."
+    nodogsplash >/dev/null 2>&1
+    sleep 2
+    
+    if ! pgrep nodogsplash >/dev/null; then
+        error "NoDogSplash falló al iniciar."
+        exit 1
+    fi
+    log "✅ NoDogSplash iniciado correctamente.\n"
+}
+
+################################################################################
+# VERIFICACIÓN FINAL
+################################################################################
+verify_services() {
+    echo -e "\n${BLUE}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BLUE}   VERIFICACIÓN DE SERVICIOS${NC}"
+    echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}\n"
+
+    info "Estado de servicios:\n"
+    
+    if pgrep hostapd >/dev/null; then
+        echo -e "  ${GREEN}✓${NC} hostapd está corriendo"
+    else
+        echo -e "  ${RED}✗${NC} hostapd NO está corriendo"
+    fi
+    
+    if pgrep dnsmasq >/dev/null; then
+        echo -e "  ${GREEN}✓${NC} dnsmasq está corriendo"
+    else
+        echo -e "  ${RED}✗${NC} dnsmasq NO está corriendo"
+    fi
+    
+    if pgrep nodogsplash >/dev/null; then
+        echo -e "  ${GREEN}✓${NC} nodogsplash está corriendo"
+    else
+        echo -e "  ${RED}✗${NC} nodogsplash NO está corriendo"
+    fi
+    
+    echo ""
+}
+
+################################################################################
+# MAIN
+################################################################################
+main() {
+    clear
+    echo -e "${BLUE}╔═══════════════════════════════════════════════════════╗${NC}"
+    echo -e "${BLUE}║                                                       ║${NC}"
+    echo -e "${BLUE}║     PORTAL CAUTIVO COMPLETO - SETUP AUTOMÁTICO       ║${NC}"
+    echo -e "${BLUE}║                                                       ║${NC}"
+    echo -e "${BLUE}╚═══════════════════════════════════════════════════════╝${NC}\n"
+    
+    check_root
+    
+    warn "Este script instalará y configurará un portal cautivo completo."
+    warn "Presiona Ctrl+C para cancelar en los próximos 5 segundos...\n"
+    sleep 5
+    
+    # Fase de instalación
+    cleanup_system
+    install_dependencies
+    install_nodogsplash
+    
+    # Fase de configuración
+    prepare_system
+    setup_hostapd
+    setup_dnsmasq
+    setup_firewall
+    setup_nodogsplash
+    
+    # Inicio de servicios
+    start_services
+    verify_services
+    
+    # Mensaje final
+    echo -e "${GREEN}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${GREEN}   ✅ PORTAL CAUTIVO ACTIVO Y FUNCIONANDO${NC}"
+    echo -e "${GREEN}═══════════════════════════════════════════════════════${NC}\n"
+    echo -e " ${CYAN}SSID:${NC}     $SSID"
+    echo -e " ${CYAN}Password:${NC} $PASSPHRASE"
+    echo -e " ${CYAN}Gateway:${NC}  $GATEWAY_IP"
+    echo -e ""
+    echo -e "${YELLOW}NOTA: WiFi desactivado en NetworkManager.${NC}"
+    echo -e "${YELLOW}Para revertir: nmcli radio wifi on${NC}\n"
+    echo -e "${CYAN}Logs de hostapd en: /var/log/portal_hostapd.log${NC}\n"
+}
+
+main
